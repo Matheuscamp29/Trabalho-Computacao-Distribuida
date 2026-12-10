@@ -76,7 +76,7 @@ resource "aws_instance" "worker" {
     branch      = var.branch
     descricao   = "Worker ${count.index + 1} do contador de produtos"
     comando     = "-m distribuido.worker"
-    ambiente    = { PORT = "8001", WORKER_ID = "worker${count.index + 1}" }
+    ambiente    = { PORT = "8001", WORKER_ID = "worker${count.index + 1}", PERMITIR_FALHAS = "1" }
   })
 
   tags = { Name = "contador-worker${count.index + 1}" }
