@@ -8,14 +8,14 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import requests
 from flask import Flask, Response, jsonify, request
 from flask_cors import CORS
 from PIL import Image, UnidentifiedImageError
 from skimage.measure import regionprops
 
-from visao.counter import separar_e_contar
+from distribuido import failure_detector
 from distribuido.distributed_manager import WORKER_URLS, processar_distribuido
+from visao.counter import separar_e_contar
 from visao.translations import DICIONARIO, traduzir
 from visao.visualization import montar_figura_distribuida
 
@@ -77,7 +77,7 @@ def contar_com_workers(imagem, objeto, parametros):
     largura_original, altura_original = imagem.size
     imagem.thumbnail((parametros["lado_max"], parametros["lado_max"]), Image.LANCZOS)
 
-    mascara = processar_distribuido(imagem, objeto, parametros)
+    mascara, distribuicao = processar_distribuido(imagem, objeto, parametros)
 
     largura, altura = imagem.size
     instancias, contagem = separar_e_contar(
@@ -92,6 +92,7 @@ def contar_com_workers(imagem, objeto, parametros):
         "mascara": mascara,
         "instancias": instancias,
         "original": (largura_original, altura_original),
+        "distribuicao": distribuicao,
         "tempo_ms": int((time.time() - inicio) * 1000),
     }
 
@@ -138,6 +139,7 @@ def montar_resposta(resultado):
         "imagem_original": {"largura": largura_original, "altura": altura_original},
         "imagem_processada": {"largura": largura, "altura": altura},
         "parametros": resultado["parametros"],
+        "distribuicao": resultado["distribuicao"],
         "tempo_ms": resultado["tempo_ms"],
     }
 
@@ -153,13 +155,14 @@ def figura_png(resultado):
 
 @app.get("/health")
 def health():
-    workers = {}
-    for url in WORKER_URLS:
-        try:
-            workers[url] = requests.get(f"{url}/health", timeout=2).status_code == 200
-        except requests.RequestException:
-            workers[url] = False
-    return jsonify(status="ok" if all(workers.values()) else "degradado", workers=workers)
+    workers = {url: failure_detector.estado(url) for url in WORKER_URLS}
+    if all(estado == "vivo" for estado in workers.values()):
+        status = "ok"
+    elif all(estado == "morto" for estado in workers.values()):
+        status = "indisponivel"
+    else:
+        status = "degradado"
+    return jsonify(status=status, workers=workers)
 
 
 @app.get("/objetos")
@@ -192,4 +195,5 @@ def contar_figura():
 
 
 if __name__ == "__main__":
+    failure_detector.iniciar(WORKER_URLS)
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
