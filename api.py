@@ -41,6 +41,7 @@ def ler_parametros(form):
         "janela": form.get("janela", 0.08, type=float),
         "lado_max": form.get("lado_max", 1000, type=int),
         "separar": ler_bool(form.get("separar"), True),
+        "workers": form.get("workers", len(WORKER_URLS), type=int),
     }
 
 
@@ -53,6 +54,8 @@ def validar(objeto, parametros):
         return "segmentos deve estar entre 10 e 5000"
     if not 100 <= parametros["lado_max"] <= 4000:
         return "lado_max deve estar entre 100 e 4000"
+    if not 1 <= parametros["workers"] <= len(WORKER_URLS):
+        return f"workers deve estar entre 1 e {len(WORKER_URLS)}"
     return None
 
 
@@ -77,7 +80,7 @@ def contar_com_workers(imagem, objeto, parametros):
     largura_original, altura_original = imagem.size
     imagem.thumbnail((parametros["lado_max"], parametros["lado_max"]), Image.LANCZOS)
 
-    mascara, distribuicao = processar_distribuido(imagem, objeto, parametros)
+    mascara, distribuicao = processar_distribuido(imagem, objeto, parametros, WORKER_URLS[:parametros["workers"]])
 
     largura, altura = imagem.size
     instancias, contagem = separar_e_contar(

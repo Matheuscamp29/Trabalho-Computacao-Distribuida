@@ -32,6 +32,7 @@ visao/
 scripts/
   contar_local.py           mesma contagem em uma máquina só, pela linha de comando
   testar_falhas.py          roda um pedido em cada cenário de falha e mostra o que a API fez
+  medir_desempenho.py       mede o tempo em uma máquina e no modo distribuído e monta a tabela
 imagens/                    fotos de exemplo e um resultado.png de amostra
 tests/                      testes sem CLIP, com workers falsos
 ```
@@ -200,6 +201,25 @@ while true; do PORT=8002 WORKER_ID=worker2 PERMITIR_FALHAS=1 python -m distribui
 
 Também dá pra provocar falha sem a rota: `Ctrl+C` num worker simula queda, e `kill -STOP <pid>` seguido de `kill -CONT <pid>` simula uma máquina travada que depois volta.
 
+## Medindo o desempenho
+
+O script `scripts/medir_desempenho.py` compara o tempo da contagem em uma máquina só com o modo distribuído. São três passos, e cada um gera ou lê um arquivo JSON:
+
+```bash
+mkdir -p medicoes
+python -m scripts.medir_desempenho local > medicoes/local.json
+python -m scripts.medir_desempenho distribuido --api http://localhost:8000 --workers 1 2 4 > medicoes/distribuido.json
+python -m scripts.medir_desempenho tabela medicoes/local.json medicoes/distribuido.json
+```
+
+- `local` carrega o CLIP e roda a contagem inteira no próprio processo, sem API nem workers. Rode numa máquina igual à dos workers, pra comparação ser justa.
+- `distribuido` chama o `/contar` da API com 1, 2 e 4 workers. Quem escolhe quantos workers o pedido usa é o campo `workers` do `/contar`, então não precisa subir a API de novo a cada rodada.
+- `tabela` junta os dois arquivos e calcula o ganho: tempo em uma máquina dividido pelo tempo distribuído.
+
+Cada foto roda uma vez de aquecimento, que não conta, e depois 5 vezes medidas (`--repeticoes`). O tempo é o mesmo `tempo_ms` da API, medido dentro do programa, sem o carregamento do modelo e sem a rede entre você e a API. O progresso aparece no terminal e o JSON sai na saída padrão, por isso o `>`.
+
+A coluna `previsto` da tabela é uma conta simples que serve de referência. Com a margem de 20%, cada bloco tem 36% da área da foto, e os 4 somam 144%. Se o tempo fosse proporcional à área e cada worker processasse seus blocos um depois do outro, o ganho seria 0,69 com 1 worker, 1,39 com 2 e 2,78 com 4. A coluna `contagem` mostra se dividir a foto mudou o resultado, e `reenvios` avisa se alguma execução teve bloco reenviado, o que distorce o tempo.
+
 ## Usando na sua aplicação
 
 É um POST multipart em `/contar` com dois campos: `imagem` (o arquivo) e `objeto` (o texto).
@@ -259,6 +279,7 @@ Parâmetros opcionais, todos via form-data:
 - `janela` (0.08): tamanho mínimo da janela de contexto do CLIP (fração do lado menor).
 - `lado_max` (1000): a imagem é reduzida pra esse lado máximo antes de ser cortada.
 - `separar` (true): false = não tenta separar objetos encostados.
+- `workers` (todos): quantos workers o pedido usa, contando do primeiro da lista `WORKER_URLS`. Serve pra medir o desempenho com menos workers sem reconfigurar a API.
 
 ## Testes
 
@@ -266,7 +287,7 @@ Parâmetros opcionais, todos via form-data:
 python -m unittest
 ```
 
-Os testes não carregam o CLIP. Eles usam workers falsos pra conferir o protocolo: rodízio dos blocos, cabeçalhos, relógio de Lamport, detector de falhas, reenvio pra outro worker, descarte de resposta atrasada, limite por worker, falhas injetadas e o formato da resposta.
+Os testes não carregam o CLIP. Eles usam workers falsos pra conferir o protocolo: rodízio dos blocos, cabeçalhos, relógio de Lamport, detector de falhas, reenvio pra outro worker, descarte de resposta atrasada, limite por worker, falhas injetadas, o formato da resposta e as contas do script de medição.
 
 ## Uma máquina só (linha de comando)
 
