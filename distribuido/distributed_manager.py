@@ -18,7 +18,7 @@ MAX_TENTATIVAS = int(os.environ.get("MAX_TENTATIVAS", 3))
 LIMITE_POR_WORKER = int(os.environ.get("LIMITE_POR_WORKER", 2))
 ESPERA_S = float(os.environ.get("ESPERA_S", 0.5))
 
-em_voo = {}
+vagas_ocupadas = {}
 trava_carga = threading.Lock()
 
 
@@ -58,17 +58,17 @@ def reservar_worker(urls, tentados, preferido):
             return None
         candidatos = [u for u in vivos if u not in tentados] or vivos
         with trava_carga:
-            livres = [u for u in candidatos if em_voo.get(u, 0) < LIMITE_POR_WORKER]
+            livres = [u for u in candidatos if vagas_ocupadas.get(u, 0) < LIMITE_POR_WORKER]
             if livres:
-                escolhido = preferido if preferido in livres else min(livres, key=lambda u: em_voo.get(u, 0))
-                em_voo[escolhido] = em_voo.get(escolhido, 0) + 1
+                escolhido = preferido if preferido in livres else min(livres, key=lambda u: vagas_ocupadas.get(u, 0))
+                vagas_ocupadas[escolhido] = vagas_ocupadas.get(escolhido, 0) + 1
                 return escolhido
         time.sleep(0.05)
 
 
 def liberar_worker(url):
     with trava_carga:
-        em_voo[url] -= 1
+        vagas_ocupadas[url] -= 1
 
 
 def ler_resposta(resposta, task_id, carimbo_envio, tile):

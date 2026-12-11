@@ -20,7 +20,7 @@ class DistributedManagerTests(unittest.TestCase):
     def setUp(self):
         logical_clock.valor = 0
         failure_detector.falhas.clear()
-        distributed_manager.em_voo.clear()
+        distributed_manager.vagas_ocupadas.clear()
         self.imagem = Image.new("RGB", (4, 4), "white")
         self.chamadas = []
         self.trava = threading.Lock()
