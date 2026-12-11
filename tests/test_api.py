@@ -6,6 +6,7 @@ import numpy as np
 from PIL import Image
 
 import api
+from distribuido import failure_detector
 
 
 class ApiTests(unittest.TestCase):
@@ -26,7 +27,8 @@ class ApiTests(unittest.TestCase):
         mascara = np.zeros((altura, largura), dtype=bool)
         mascara[5:15, 5:15] = True
         mascara[25:35, 25:35] = True
-        return mascara
+        distribuicao = [{"bloco": i, "worker": "worker1", "tentativas": 1, "tempo_ms": 5} for i in range(4)]
+        return mascara, distribuicao
 
     def test_counts_objects_from_workers_mask(self):
         with patch("api.processar_distribuido", side_effect=self.mascara_falsa):
@@ -37,6 +39,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(corpo["objeto_en"], "milk carton")
         self.assertEqual(len(corpo["instancias"]), 2)
         self.assertEqual(corpo["imagem_original"], {"largura": 40, "altura": 40})
+        self.assertEqual([b["bloco"] for b in corpo["distribuicao"]], [0, 1, 2, 3])
+        self.assertEqual(corpo["distribuicao"][0], {"bloco": 0, "worker": "worker1", "tentativas": 1, "tempo_ms": 5})
         self.assertNotIn("figura_png_base64", corpo)
 
     def test_figure_route_returns_png(self):
@@ -55,6 +59,21 @@ class ApiTests(unittest.TestCase):
             resposta = self.post(objeto="garrafa")
         self.assertEqual(resposta.status_code, 503)
         self.assertIn("Falha ao processar tiles", resposta.get_json()["erro"])
+
+    def test_health_mostra_o_estado_que_o_detector_atribui_a_cada_worker(self):
+        failure_detector.falhas.clear()
+        self.addCleanup(failure_detector.falhas.clear)
+        primeiro, segundo = api.WORKER_URLS[0], api.WORKER_URLS[1]
+
+        self.assertEqual(self.cliente.get("/health").get_json()["status"], "ok")
+
+        failure_detector.falhas[segundo] = failure_detector.FALHAS_PARA_MORTO
+        corpo = self.cliente.get("/health").get_json()
+        self.assertEqual(corpo["status"], "degradado")
+        self.assertEqual(corpo["workers"], {primeiro: "vivo", segundo: "morto"})
+
+        failure_detector.falhas[primeiro] = failure_detector.FALHAS_PARA_MORTO
+        self.assertEqual(self.cliente.get("/health").get_json()["status"], "indisponivel")
 
 
 if __name__ == "__main__":

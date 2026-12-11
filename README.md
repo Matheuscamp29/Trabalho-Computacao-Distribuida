@@ -10,15 +10,17 @@ O processamento pesado não roda na API: ela coordena dois (ou mais) workers, qu
 2. Manda os 4 blocos em paralelo pros workers, alternando: blocos 0 e 2 pro primeiro, 1 e 3 pro segundo. Cada envio leva os cabeçalhos `X-Task-Id` e `X-Lamport-Timestamp`. Cada bloco recebe uma quantidade de superpixels proporcional à área dele (uns 36% de `segmentos`), pra cada superpixel ter o mesmo tamanho que teria na imagem inteira.
 3. Cada worker roda SLIC + CLIP no seu bloco e devolve uma máscara binária (bytes 0/1), sem JSON, pra economizar banda.
 4. A API costura só a zona central de cada máscara numa máscara do tamanho da imagem, separa objetos colados e conta.
-5. Se qualquer bloco falhar, a resposta é 503. Nunca sai contagem parcial. A API espera no máximo 300 segundos por bloco; dá pra mudar com a variável de ambiente `TIMEOUT_S`.
+5. Se um worker cair, travar ou devolver erro, a API manda o bloco pra outro worker, até 3 tentativas por bloco. Só responde 503 quando um bloco esgota as tentativas ou não sobra worker vivo. Nunca sai contagem parcial. Os detalhes estão em [Tratamento de falhas](#tratamento-de-falhas).
 
 Como as pastas estão organizadas:
 
 ```text
 api.py                      a API Flask: só coordena, não carrega o CLIP
 distribuido/
-  distributed_manager.py    corta a imagem, envia os blocos, costura as máscaras
+  distributed_manager.py    corta a imagem, envia os blocos, reenvia os que falham, costura as máscaras
+  failure_detector.py       heartbeat: classifica cada worker em vivo, suspeito ou morto
   worker.py                 servidor Flask que carrega o CLIP e atende /process_tile
+  fault_injection.py        falhas de propósito no worker, pra testar (desligado por padrão)
   logical_clock.py          relógio de Lamport (um contador por processo)
 visao/
   pipeline.py               carregar -> SLIC -> CLIP -> máscara -> contagem
@@ -29,6 +31,7 @@ visao/
   visualization.py          figuras das etapas
 scripts/
   contar_local.py           mesma contagem em uma máquina só, pela linha de comando
+  testar_falhas.py          roda um pedido em cada cenário de falha e mostra o que a API fez
 imagens/                    fotos de exemplo e um resultado.png de amostra
 tests/                      testes sem CLIP, com workers falsos
 ```
@@ -67,6 +70,8 @@ Confere se a API enxerga os workers:
 curl http://localhost:8000/health
 ```
 
+Tem que voltar `"status": "ok"` e os dois workers como `vivo`. Nos primeiros segundos, enquanto os workers ainda carregam o modelo, eles aparecem como `suspeito` ou `morto`.
+
 E manda uma foto:
 
 ```bash
@@ -97,14 +102,103 @@ python api.py
 
 Cada processo tem seu próprio contador, começando em zero. Ao enviar uma mensagem, incrementa o contador (`tick`). Ao receber uma mensagem com timestamp `T`, atualiza pra `max(contador_local, T) + 1` (`receive`). Isso registra a ordem causal das mensagens mesmo que os relógios físicos das máquinas sejam diferentes.
 
-A API identifica cada bloco por `X-Task-Id` e manda seu contador em `X-Lamport-Timestamp`. O worker devolve os mesmos cabeçalhos com seu novo timestamp, mais `X-Worker-Id`. Nos logs, procure as linhas `SEND` e `RECEIVE` com o mesmo `task`: o `RECEIVE` do worker sempre tem timestamp maior que o `SEND` da API, e o `RECEIVE` da API é maior que o `SEND` do worker. Os números exatos dependem da ordem de execução paralela. Exemplo pra um bloco:
+A API identifica cada bloco por `X-Task-Id` e manda seu contador em `X-Lamport-Timestamp`. O worker devolve os mesmos cabeçalhos com seu novo timestamp, mais `X-Worker-Id` e `X-In-Reply-To`, que repete o timestamp do envio que ele está respondendo. Nos logs, procure as linhas `SEND` e `RECEIVE` com o mesmo `task`: o `RECEIVE` do worker sempre tem timestamp maior que o `SEND` da API, e o `RECEIVE` da API é maior que o `SEND` do worker. Os números exatos dependem da ordem de execução paralela. Exemplo pra um bloco:
 
 ```text
-[api] SEND task=abc-0 worker=http://127.0.0.1:8001 lamport=1
+[api] SEND task=abc-0 tentativa=1 worker=http://127.0.0.1:8001 lamport=1
 [worker1] RECEIVE task=abc-0 remote=1 lamport=2
 [worker1] SEND task=abc-0 lamport=3
-[api] RECEIVE task=abc-0 worker=http://127.0.0.1:8001 remote=3 lamport=4
+[api] RECEIVE task=abc-0 tentativa=1 worker=http://127.0.0.1:8001 remote=3 lamport=4
 ```
+
+O heartbeat do detector de falhas não entra no relógio. Só a mudança de estado de um worker conta como evento e ganha timestamp.
+
+## Tratamento de falhas
+
+A API parte do princípio de que qualquer worker pode cair, travar ou responder errado no meio de um pedido. O que ela faz, tudo escrito à mão em `distribuido/`:
+
+- **Detector de falhas.** A cada segundo a API chama o `/health` de cada worker (heartbeat). Uma falha deixa o worker `suspeito`; três seguidas, `morto`. Qualquer resposta devolve ele pra `vivo`. Erro de conexão no envio de um bloco também conta como falha. Worker morto não recebe bloco novo.
+- **Reenvio.** Se o envio de um bloco dá erro de conexão, estoura o tempo, volta com erro HTTP ou com resposta inválida, a API manda o mesmo bloco de novo, de preferência pra um worker que ainda não tentou aquele bloco. São até 3 tentativas, com pausa de 0,5 s antes da segunda e 1 s antes da terceira.
+- **Abandono.** Se o detector dá como morto um worker que está com um bloco em andamento, a API não espera o tempo limite: abandona aquela tentativa na hora e reenvia.
+- **Resposta atrasada.** A tentativa abandonada pode acabar respondendo depois, se o worker só estava travado. A API guarda, pra cada bloco, o timestamp de Lamport do último envio, e só aceita a resposta que traz esse timestamp em `X-In-Reply-To`. Resposta de um envio mais antigo é descartada.
+- **Resposta inválida.** Além do status 200, a API confere `X-Task-Id`, `X-In-Reply-To`, se o timestamp do worker é maior que o do envio e se a máscara tem o tamanho do bloco. Qualquer diferença vira reenvio.
+- **Limite por worker.** Cada worker recebe no máximo 2 blocos ao mesmo tempo. Quando um cai, os blocos dele esperam vaga no outro em vez de sobrecarregar a máquina.
+- **Um worker só.** Com um único worker vivo o sistema continua respondendo, só mais devagar. Se não sobrar nenhum, a resposta é 503 na hora.
+
+O worker não guarda estado e a máscara de um bloco é sempre a mesma pra mesma entrada. Por isso processar um bloco duas vezes não muda o resultado, só gasta tempo de máquina.
+
+Um worker travado no meio do pedido aparece assim no log da API (execução real, com os dois workers na mesma máquina):
+
+```text
+[api] SEND task=faf2bd792d41-1 tentativa=1 worker=http://127.0.0.1:8002 lamport=125
+[api] DETECTOR worker=http://127.0.0.1:8002 vivo->suspeito lamport=128 motivo=sem resposta ao heartbeat
+[api] DETECTOR worker=http://127.0.0.1:8002 suspeito->morto lamport=129 motivo=sem resposta ao heartbeat
+[api] ABANDON task=faf2bd792d41-1 worker=http://127.0.0.1:8002 lamport=131 motivo=worker declarado morto
+[api] SEND task=faf2bd792d41-1 tentativa=2 worker=http://127.0.0.1:8001 lamport=133
+[api] RECEIVE task=faf2bd792d41-1 tentativa=2 worker=http://127.0.0.1:8001 remote=139 lamport=140
+[api] DETECTOR worker=http://127.0.0.1:8002 morto->vivo lamport=142 motivo=voltou a responder
+[api] RECEIVE task=faf2bd792d41-1 tentativa=1 worker=http://127.0.0.1:8002 remote=129 lamport=143
+[api] DISCARD task=faf2bd792d41-1 tentativa=1 worker=http://127.0.0.1:8002 lamport=144 motivo=resposta atrasada: responde ao envio 125, o envio vigente é 133
+```
+
+Dá pra ajustar o comportamento com variáveis de ambiente na API:
+
+| Variável | Padrão | O que controla |
+|---|---|---|
+| `TIMEOUT_S` | 300 | segundos de espera pela resposta de um bloco |
+| `TIMEOUT_CONEXAO_S` | 3 | segundos pra abrir a conexão com o worker |
+| `MAX_TENTATIVAS` | 3 | envios por bloco antes de desistir |
+| `ESPERA_S` | 0.5 | pausa antes da segunda tentativa; dobra a cada nova |
+| `LIMITE_POR_WORKER` | 2 | blocos simultâneos por worker |
+| `HEARTBEAT_S` | 1 | intervalo entre heartbeats |
+| `TIMEOUT_HEARTBEAT_S` | 1.5 | segundos de espera por um heartbeat |
+| `FALHAS_PARA_MORTO` | 3 | falhas seguidas até o worker ser dado como morto |
+
+### Testando as falhas
+
+O worker tem a rota `POST /falha`, que arma uma falha pro próximo bloco que chegar. Ela só funciona se o worker subir com `PERMITIR_FALHAS=1`; sem isso responde 403. Os modos:
+
+- `erro`: responde 500.
+- `corromper`: devolve a máscara com um byte a menos.
+- `atraso`: espera `segundos` antes de processar.
+- `congelar`: para de responder por `segundos`, inclusive no `/health`, e depois processa e responde normalmente.
+- `morrer`: encerra o processo.
+- `nenhuma`: desarma.
+
+O campo `vezes` (padrão 1) diz quantos blocos a falha atinge. Por exemplo, pra travar o segundo worker por 20 segundos no meio de um pedido:
+
+```bash
+curl -X POST -d modo=congelar -d segundos=20 http://localhost:8002/falha
+curl -F "imagem=@imagens/images.jpg" -F "objeto=garrafa de agua" http://localhost:8000/contar
+```
+
+Pra rodar todos os cenários em sequência e ver o resumo:
+
+```bash
+python -m scripts.testar_falhas
+```
+
+Saída de uma execução com a API e os dois workers na mesma máquina:
+
+```text
+cenário                                    http  qtd  tentativas  quem respondeu                       tempo  resultado
+sem falha                                   200    4  1 1 1 1     worker1 worker2 worker1 worker2      22.0s  ok
+um worker devolve erro em um bloco          200    4  1 2 1 1     worker1 worker1 worker1 worker2      21.4s  ok
+um worker devolve resposta corrompida       200    4  1 2 1 1     worker1 worker1 worker1 worker2      28.5s  ok
+um worker congela no meio do pedido         200    4  1 2 1 2     worker1 worker1 worker1 worker1      17.0s  ok
+um worker cai no meio do pedido             200    4  1 2 1 2     worker1 worker1 worker1 worker1      21.0s  ok
+todos os workers caem                       503    -  -           -                                     1.5s  ok
+sem falha, depois da volta dos workers      200    4  1 1 1 1     worker1 worker2 worker1 worker2      29.0s  ok
+cenários fora do esperado: 0
+```
+
+O script precisa alcançar a API e os workers, então rode na mesma rede deles. Nos cenários em que o worker morre, ele tem que voltar sozinho. Pra isso, suba cada worker dentro de um laço:
+
+```bash
+while true; do PORT=8002 WORKER_ID=worker2 PERMITIR_FALHAS=1 python -m distribuido.worker; sleep 1; done
+```
+
+Também dá pra provocar falha sem a rota: `Ctrl+C` num worker simula queda, e `kill -STOP <pid>` seguido de `kill -CONT <pid>` simula uma máquina travada que depois volta.
 
 ## Usando na sua aplicação
 
@@ -133,9 +227,17 @@ Volta assim:
   "imagem_original": { "largura": 1800, "altura": 2400 },
   "imagem_processada": { "largura": 750, "altura": 1000 },
   "parametros": { "limiar": 0.6, "segmentos": 600, "compacidade": 10.0, "area_min": 0.003, "sensibilidade": 0.06, "janela": 0.08, "lado_max": 1000, "separar": true },
+  "distribuicao": [
+    { "bloco": 0, "worker": "worker1", "tentativas": 1, "tempo_ms": 4210 },
+    { "bloco": 1, "worker": "worker2", "tentativas": 1, "tempo_ms": 4190 },
+    { "bloco": 2, "worker": "worker1", "tentativas": 1, "tempo_ms": 4380 },
+    { "bloco": 3, "worker": "worker2", "tentativas": 1, "tempo_ms": 4405 }
+  ],
   "tempo_ms": 4500
 }
 ```
+
+`distribuicao` mostra, pra cada bloco, qual worker respondeu, quantos envios foram necessários e quanto tempo levou. `tentativas` maior que 1 quer dizer que houve reenvio.
 
 As coordenadas são em pixels da imagem que você mandou, então dá pra desenhar os retângulos direto por cima dela no front. CORS tá liberado, pode chamar do navegador.
 
@@ -143,7 +245,7 @@ O limite de tamanho da foto é 20 MB; dá pra mudar com a variável de ambiente 
 
 Outras rotas:
 
-- `GET /health`: diz se cada worker está respondendo (`status` vira `degradado` se algum caiu).
+- `GET /health`: diz o estado de cada worker segundo o detector de falhas (`vivo`, `suspeito` ou `morto`). O `status` é `ok` com todos vivos, `indisponivel` com todos mortos e `degradado` no resto.
 - `GET /objetos`: lista os nomes em português que a API já traduz. O que não estiver na lista é usado como veio, então em inglês funciona melhor ("milk carton").
 - `POST /contar/figura`: mesma entrada do `/contar`, mas devolve um PNG com a foto, a máscara costurada dos workers e as instâncias numeradas. Mandar `figura=true` no `/contar` inclui esse PNG em base64 no campo `figura_png_base64`.
 
@@ -164,7 +266,7 @@ Parâmetros opcionais, todos via form-data:
 python -m unittest
 ```
 
-Os testes não carregam o CLIP. Eles usam workers falsos pra conferir o protocolo: rodízio dos blocos, cabeçalhos, relógio de Lamport, falha de worker virando 503 e o formato da resposta.
+Os testes não carregam o CLIP. Eles usam workers falsos pra conferir o protocolo: rodízio dos blocos, cabeçalhos, relógio de Lamport, detector de falhas, reenvio pra outro worker, descarte de resposta atrasada, limite por worker, falhas injetadas e o formato da resposta.
 
 ## Uma máquina só (linha de comando)
 
