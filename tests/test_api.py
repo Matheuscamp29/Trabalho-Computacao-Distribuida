@@ -21,8 +21,8 @@ class ApiTests(unittest.TestCase):
         dados = {"imagem": (io.BytesIO(self.imagem_bytes), "foto.png"), **campos}
         return self.cliente.post(rota, data=dados, content_type="multipart/form-data")
 
-    @staticmethod
-    def mascara_falsa(imagem, objeto, parametros):
+    def mascara_falsa(self, imagem, objeto, parametros, worker_urls=None):
+        self.workers_usados = worker_urls
         largura, altura = imagem.size
         mascara = np.zeros((altura, largura), dtype=bool)
         mascara[5:15, 5:15] = True
@@ -59,6 +59,19 @@ class ApiTests(unittest.TestCase):
             resposta = self.post(objeto="garrafa")
         self.assertEqual(resposta.status_code, 503)
         self.assertIn("Falha ao processar tiles", resposta.get_json()["erro"])
+
+    def test_campo_workers_limita_quais_workers_recebem_o_pedido(self):
+        with patch("api.processar_distribuido", side_effect=self.mascara_falsa):
+            completo = self.post(objeto="caixa de leite")
+            reduzido = self.post(objeto="caixa de leite", workers="1")
+        self.assertEqual(completo.get_json()["parametros"]["workers"], len(api.WORKER_URLS))
+        self.assertEqual(reduzido.status_code, 200)
+        self.assertEqual(self.workers_usados, api.WORKER_URLS[:1])
+
+    def test_campo_workers_fora_do_intervalo_e_recusado(self):
+        for valor in ("0", str(len(api.WORKER_URLS) + 1)):
+            resposta = self.post(objeto="caixa de leite", workers=valor)
+            self.assertEqual(resposta.status_code, 400, valor)
 
     def test_health_mostra_o_estado_que_o_detector_atribui_a_cada_worker(self):
         failure_detector.falhas.clear()
