@@ -300,4 +300,4 @@ Roda a mesma contagem sem workers e gera um `resultado.png` com as quatro etapas
 
 ## Relatório
 
-O relatório da primeira entrega está em `relatorio.pdf`, no template de artigo da SBC. O fonte LaTeX é mantido pelo grupo no Overleaf.
+O relatório está em `relatorio.pdf`.
