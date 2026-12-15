@@ -41,7 +41,7 @@ resource "aws_security_group" "contador" {
     from_port   = 8000
     to_port     = 8000
     protocol    = "tcp"
-    cidr_blocks = [var.meu_ip]
+    cidr_blocks = concat([var.meu_ip], var.outros_ips)
   }
 
   ingress {
@@ -49,6 +49,13 @@ resource "aws_security_group" "contador" {
     to_port   = 8001
     protocol  = "tcp"
     self      = true
+  }
+
+  ingress {
+    from_port   = 8001
+    to_port     = 8001
+    protocol    = "tcp"
+    cidr_blocks = concat([var.meu_ip], var.outros_ips)
   }
 
   egress {
@@ -79,6 +86,10 @@ resource "aws_instance" "worker" {
     ambiente    = { PORT = "8001", WORKER_ID = "worker${count.index + 1}", PERMITIR_FALHAS = "1" }
   })
 
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
   tags = { Name = "contador-worker${count.index + 1}" }
 }
 
@@ -104,6 +115,10 @@ resource "aws_instance" "api" {
       WORKER_URLS = join(",", [for w in aws_instance.worker : "http://${w.private_ip}:8001"])
     }
   })
+
+  lifecycle {
+    ignore_changes = [ami]
+  }
 
   tags = { Name = "contador-api" }
 }
