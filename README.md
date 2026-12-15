@@ -393,3 +393,5 @@ Roda a mesma contagem sem workers e gera um `resultado.png` com as quatro etapas
 ## Relatório
 
 O relatório está em `relatorio.pdf`.
+
+Os slides da apresentação estão em `apresentacao.pdf`.
