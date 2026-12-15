@@ -12,6 +12,11 @@ variable "meu_ip" {
   type = string
 }
 
+variable "outros_ips" {
+  type    = list(string)
+  default = []
+}
+
 variable "chave_publica" {
   type    = string
   default = "~/.ssh/id_ed25519.pub"
