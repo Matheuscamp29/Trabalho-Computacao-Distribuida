@@ -33,6 +33,11 @@ scripts/
   contar_local.py           mesma contagem em uma máquina só, pela linha de comando
   testar_falhas.py          roda um pedido em cada cenário de falha e mostra o que a API fez
   medir_desempenho.py       mede o tempo em uma máquina e no modo distribuído e monta a tabela
+infra/
+  main.tf                   máquinas, chave SSH e regras de rede na AWS
+  variables.tf              opções: região, IP liberado, quantidade de workers
+  outputs.tf                endereços que o Terraform mostra no final
+  inicializa.sh             instala e liga o programa em cada máquina
 imagens/                    fotos de exemplo e um resultado.png de amostra
 tests/                      testes sem CLIP, com workers falsos
 ```
@@ -98,6 +103,93 @@ python api.py
 $env:WORKER_URLS = "http://IP_DA_MAQUINA_1:8001,http://IP_DA_MAQUINA_2:8001"
 python api.py
 ```
+
+## Rodando na AWS
+
+A pasta `infra/` tem o Terraform que cria tudo: uma máquina pra API, uma pra cada worker e as regras de rede. Cada máquina baixa o código deste repositório, instala as dependências e liga o programa sozinha.
+
+A AWS cobra por hora ligada. Com 4 workers dá perto de US$ 0,22 por hora, então derrube tudo quando terminar.
+
+### Preparando
+
+Só precisa fazer uma vez:
+
+1. Tenha uma conta na AWS no plano pago, porque a máquina dos workers (`t3.medium`) não entra no plano gratuito. O crédito de conta nova vale nos dois.
+2. Instale o [Terraform](https://developer.hashicorp.com/terraform/install) 1.5 ou mais novo e o [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html).
+3. No IAM, crie um usuário com as permissões `AmazonEC2FullAccess` e `AmazonSSMReadOnlyAccess` e gere uma chave de acesso pra ele.
+4. Rode `aws configure --profile pessoal` e cole a chave. O Terraform procura o perfil com esse nome.
+5. Confira se existe uma chave SSH em `~/.ssh/id_ed25519.pub`. Se não existir, crie com `ssh-keygen -t ed25519`.
+6. Crie o arquivo `infra/terraform.tfvars`, que fica fora do git:
+
+```hcl
+meu_ip             = "203.0.113.10/32"
+regiao             = "us-east-2"
+quantidade_workers = 4
+```
+
+- `meu_ip`: o IP da sua rede com `/32` no final. Pra descobrir, `curl https://checkip.amazonaws.com`. Só ele acessa as máquinas. Pra liberar a API e os workers pra mais alguém, acrescente `outros_ips = ["IP_DA_PESSOA/32"]`.
+- `regiao`: conta nova com endereço no Brasil só funciona em `us-east-2`. Em outra região o Terraform para com erro 403.
+- `quantidade_workers`: escolha antes de subir. Pra mudar depois, derrube e suba de novo, porque a API só recebe a lista de workers quando é criada.
+
+As máquinas rodam o código que está na `main` do GitHub, não o do seu computador. Pra usar outra branch ou um fork, defina `branch` e `repositorio` no mesmo arquivo. As outras opções estão em `infra/variables.tf`.
+
+### Subindo
+
+```bash
+terraform -chdir=infra init
+terraform -chdir=infra apply
+```
+
+Digite `yes` quando ele pedir. No final aparecem os endereços: `api` é a máquina da API e `workers` são os workers em ordem, começando pelo `worker1`. Pra ver de novo, rode `terraform -chdir=infra output`.
+
+As máquinas ainda levam de 5 a 10 minutos instalando tudo. Nesse tempo é normal o comando abaixo não conectar ou mostrar worker como `morto`. Quando vier `"status": "ok"` e todos os workers como `vivo`, tá pronto:
+
+```bash
+curl http://IP_DA_API:8000/health
+```
+
+Daí em diante é igual a rodar na sua máquina, só muda o endereço:
+
+```bash
+curl -F "imagem=@imagens/images.jpg" -F "objeto=garrafa de agua" http://IP_DA_API:8000/contar
+```
+
+Se o seu IP mudar, troque o `meu_ip` e rode o `apply` de novo. Só a regra de rede muda, as máquinas continuam no ar.
+
+### Falhas e medições na AWS
+
+Os workers criados pelo Terraform já sobem com `PERMITIR_FALHAS=1`. Pra travar o `worker2` por 15 segundos e ver outro worker assumir o bloco dele:
+
+```bash
+curl -X POST -d modo=congelar -d segundos=15 http://IP_DO_WORKER2:8001/falha
+curl -F "imagem=@imagens/images.jpg" -F "objeto=garrafa de agua" http://IP_DA_API:8000/contar
+```
+
+A `quantidade` sai igual à de antes, e um dos blocos aparece com `"tentativas": 2`.
+
+O resto passa por SSH, liberado só pro `meu_ip`. Se não conectar, tente de outra rede, porque algumas bloqueiam a porta 22.
+
+```bash
+# log da API ao vivo
+ssh ubuntu@IP_DA_API 'sudo journalctl -u contador -f'
+
+# todos os cenários de falha
+ssh ubuntu@IP_DA_API 'cd /opt/app && venv/bin/python -m scripts.testar_falhas'
+
+# passo "local" da medição de desempenho, dentro de um worker
+mkdir -p medicoes
+ssh ubuntu@IP_DO_WORKER1 'cd /opt/app && sudo systemctl stop contador && sudo venv/bin/python -m scripts.medir_desempenho local; sudo systemctl start contador' > medicoes/local.json
+```
+
+Os outros dois passos da medição rodam do seu computador, como em [Medindo o desempenho](#medindo-o-desempenho), com `--api http://IP_DA_API:8000`.
+
+### Derrubando
+
+```bash
+terraform -chdir=infra destroy
+```
+
+Digite `yes` e espere o `Destroy complete!`. Até isso aparecer, a AWS continua cobrando.
 
 ## Relógio lógico de Lamport
 
